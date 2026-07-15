@@ -2,12 +2,15 @@
 .env
 credentials.json
 token.json
+*.bak
 linkedin_session.json
 
 # Runtime state
 *.log
 bot.pid
 seen_emails.json
+pending_replies.json
+*_sent.json
 
 # Databases (personal data)
 *.db

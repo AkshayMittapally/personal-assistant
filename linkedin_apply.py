@@ -18,23 +18,41 @@ from playwright.async_api import async_playwright
 
 config = dotenv_values(Path.home() / ".env")
 
+# Applicant details used when filling external ATS forms
+APPLICANT_FIRST    = "Akshay"
+APPLICANT_LAST     = "Mittapally"
+APPLICANT_EMAIL    = config.get("GMAIL_ADDRESS", "akshayreddy2022@gmail.com")
+APPLICANT_PHONE    = config.get("APPLICANT_PHONE", "")
+APPLICANT_LINKEDIN  = config.get("LINKEDIN_PROFILE_URL", "https://www.linkedin.com/in/akshay-mitttapally-sr-dotnet/")
+EXTERNAL_SITE_PASS  = config.get("EXTERNAL_SITE_PASSWORD", "Akshay@external1")
+
 TELEGRAM_TOKEN = config.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT  = config.get("TELEGRAM_CHAT_ID")
 TELEGRAM_API   = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
 # Job search keywords matching Akshay's profile
 JOB_KEYWORDS = [
+    # .NET / C#
     "Software Developer .NET",
     "ASP.NET Core Developer",
     "Full Stack Developer .NET",
-    "Software Engineer AWS",
     ".NET Developer AWS",
+    # Python / Cloud
+    "Python Developer AWS",
+    "Python Backend Engineer",
+    "Cloud Engineer AWS",
+    "Platform Engineer AWS",
+    # AI / ML
+    "Machine Learning Engineer",
+    "AI Engineer Python",
+    "MLOps Engineer",
+    "LLM Engineer",
 ]
 
 LINKEDIN_EMAIL    = config.get("LINKEDIN_EMAIL")
 LINKEDIN_PASSWORD = config.get("LINKEDIN_PASSWORD")
 
-LOCATION     = "Irvine, CA"
+LOCATION     = "United States"
 DB_PATH      = Path(__file__).parent / "applied_jobs.db"
 SESSION_FILE = Path(__file__).parent / "linkedin_session.json"
 
@@ -61,10 +79,11 @@ def init_db():
     """)
     # Add columns if upgrading from older schema
     for col, definition in [
-        ("stage",           "TEXT DEFAULT 'pending'"),
-        ("notes",           "TEXT"),
-        ("tailored_resume", "TEXT"),
-        ("recruiter",       "TEXT"),
+        ("stage",            "TEXT DEFAULT 'pending'"),
+        ("notes",            "TEXT"),
+        ("tailored_resume",  "TEXT"),
+        ("recruiter",        "TEXT"),
+        ("follow_up_sent",   "INTEGER DEFAULT 0"),
     ]:
         try:
             conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} {definition}")
@@ -236,6 +255,7 @@ async def search_jobs(page, keyword):
         f"keywords={keyword.replace(' ', '%20')}"
         f"&location={LOCATION.replace(' ', '%20').replace(',', '%2C')}"
         f"&f_AL=true"
+        f"&f_WT=2"
         f"&sortBy=DD"
     )
     await page.goto(url, wait_until="domcontentloaded")
@@ -312,13 +332,478 @@ async def search_jobs(page, keyword):
     return jobs
 
 
-async def apply_to_job(page, job):
-    """Apply to a single Easy Apply job."""
+async def _extract_form_fields(page) -> list:
+    """Extract visible unfilled form fields from the current Easy Apply step."""
+    return await page.evaluate("""() => {
+        const modal = document.querySelector('.jobs-easy-apply-modal') || document.body;
+        const fields = [];
+        const seen = new Set();
+
+        modal.querySelectorAll('input:not([type=hidden]):not([type=file]):not([type=submit]), select, textarea').forEach(el => {
+            if (!el.offsetParent) return; // skip hidden elements
+            const id = el.id || el.name || '';
+            // label via for= or aria-label or placeholder or closest legend/label text
+            let label = '';
+            if (el.id) {
+                const lbl = document.querySelector(`label[for="${el.id}"]`);
+                if (lbl) label = lbl.innerText.trim();
+            }
+            if (!label) label = el.getAttribute('aria-label') || el.getAttribute('placeholder') || '';
+            if (!label) {
+                const parent = el.closest('div[class*="form"], fieldset, div[class*="question"]');
+                if (parent) {
+                    const lbl = parent.querySelector('label, legend, span[class*="label"]');
+                    if (lbl) label = lbl.innerText.trim();
+                }
+            }
+            if (!label || seen.has(label)) return;
+            seen.add(label);
+
+            const opts = el.tagName === 'SELECT'
+                ? Array.from(el.options).map(o => o.text.trim()).filter(t => t && t !== 'Select an option')
+                : [];
+
+            fields.push({
+                id: el.id || '',
+                name: el.name || '',
+                type: el.type || el.tagName.toLowerCase(),
+                label: label.replace(/\\s+/g, ' ').substring(0, 120),
+                value: el.value || '',
+                options: opts,
+            });
+        });
+
+        // Also capture radio groups
+        const radioGroups = {};
+        modal.querySelectorAll('input[type=radio]').forEach(el => {
+            if (!el.offsetParent) return;
+            const group = el.name || el.getAttribute('data-test-text-entity-list-form-item') || '';
+            if (!group) return;
+            if (!radioGroups[group]) {
+                let label = el.getAttribute('aria-label') || '';
+                if (!label) {
+                    const fieldset = el.closest('fieldset');
+                    if (fieldset) {
+                        const legend = fieldset.querySelector('legend, span[class*="label"]');
+                        if (legend) label = legend.innerText.trim();
+                    }
+                }
+                if (!label || seen.has(label)) return;
+                seen.add(label);
+                radioGroups[group] = { label, options: [], name: group };
+            }
+            const optLabel = el.closest('label')?.innerText?.trim()
+                || document.querySelector(`label[for="${el.id}"]`)?.innerText?.trim()
+                || el.value;
+            if (optLabel) radioGroups[group].options.push(optLabel);
+        });
+
+        for (const g of Object.values(radioGroups)) {
+            fields.push({ id: '', name: g.name, type: 'radio', label: g.label, value: '', options: g.options });
+        }
+
+        return fields;
+    }""")
+
+
+async def _fill_form_step(page, job: dict, cover_letter: str | None, resume_uploaded: list, filled_labels: set | None = None):
+    """Fill all visible form fields in the current Easy Apply step."""
+    from resume_tailor import answer_form_questions
+    if filled_labels is None:
+        filled_labels = set()
+
+    # 1. Upload resume PDF (only once, first time a file input appears)
+    resume_pdf = job.get("_resume_pdf")
+    if resume_pdf and not resume_uploaded[0]:
+        file_input = await page.query_selector("input[type='file']")
+        if file_input:
+            try:
+                await file_input.set_input_files(resume_pdf)
+                await page.wait_for_timeout(1500)
+                resume_uploaded[0] = True
+                print("  ✅ Uploaded tailored resume PDF")
+            except Exception as e:
+                print(f"  ⚠️ Resume upload failed: {e}")
+
+    # 2. Fill cover letter / message textarea
+    if cover_letter:
+        cover_field = await page.query_selector(
+            "textarea[id*='cover'], textarea[aria-label*='cover' i], "
+            "textarea[aria-label*='message' i], textarea[aria-label*='letter' i], "
+            "textarea[placeholder*='cover' i], textarea[placeholder*='message' i]"
+        )
+        if cover_field:
+            current = await cover_field.input_value()
+            if not current.strip():
+                await cover_field.fill(cover_letter)
+                print(f"  ✅ Filled cover letter ({len(cover_letter)} chars)")
+
+    # 3. Extract and answer remaining questions via Claude
+    fields = await _extract_form_fields(page)
+    unfilled = [f for f in fields if not f["value"] and f["type"] not in ("file",) and f["label"] not in filled_labels]
+    if not unfilled:
+        return
+
+    print(f"  Answering {len(unfilled)} form field(s)...")
+    answers = answer_form_questions(unfilled, job["title"], job["company"])
+    if not answers:
+        return
+
+    for field in unfilled:
+        answer = answers.get(field["label"], "")
+        if not answer:
+            continue
+        try:
+            if field["type"] == "radio":
+                answer_lower = answer.lower()
+                for opt in field["options"]:
+                    if opt.lower() == answer_lower or answer_lower in opt.lower():
+                        clicked = await page.evaluate(f"""() => {{
+                            const inputs = document.querySelectorAll('input[type=radio][name="{field["name"]}"]');
+                            for (const inp of inputs) {{
+                                const lbl = inp.closest('label')?.innerText?.trim()
+                                    || document.querySelector(`label[for="${{inp.id}}"]`)?.innerText?.trim() || '';
+                                if (lbl.toLowerCase().includes("{opt.lower().replace('"', '')}")) {{
+                                    inp.click(); return true;
+                                }}
+                            }}
+                            return false;
+                        }}""")
+                        if clicked:
+                            print(f"  ✅ Radio '{field['label']}' → '{opt}'")
+                            filled_labels.add(field["label"])
+                        break
+
+            elif field["type"] == "select-one" or field["type"] == "select":
+                sel = await page.query_selector(f"select[id='{field['id']}']" if field["id"] else f"select[name='{field['name']}']")
+                if sel:
+                    await sel.select_option(label=answer)
+                    print(f"  ✅ Select '{field['label']}' → '{answer}'")
+                    filled_labels.add(field["label"])
+
+            elif field["type"] in ("text", "number", "tel", "email", "textarea"):
+                sel = (
+                    await page.query_selector(f"#{field['id']}") if field["id"]
+                    else await page.query_selector(f"[name='{field['name']}']") if field["name"]
+                    else None
+                )
+                if sel:
+                    current = await sel.input_value()
+                    if not current.strip():
+                        await sel.fill(str(answer))
+                        print(f"  ✅ Text '{field['label']}' → '{answer}'")
+                        filled_labels.add(field["label"])
+
+        except Exception as e:
+            print(f"  ⚠️ Could not fill '{field['label']}': {e}")
+
+
+async def _handle_external_auth(page) -> bool:
+    """
+    If the external site shows a login/signup wall, attempt to log in.
+    Falls back to creating an account if login fails.
+    Returns True if we successfully got past the auth wall (or there was none).
+    """
+    await page.wait_for_timeout(2000)
+
+    # Detect common auth-wall indicators
+    login_indicators = await page.evaluate("""() => {
+        const text = document.body.innerText.toLowerCase();
+        const hasLoginForm = !!document.querySelector(
+            'input[type="password"], input[name="password"], input[id*="password" i]'
+        );
+        const hasSignInText = text.includes('sign in') || text.includes('log in') || text.includes('login');
+        const hasSignUpText = text.includes('sign up') || text.includes('create account') || text.includes('register');
+        return { hasLoginForm, hasSignInText, hasSignUpText };
+    }""")
+
+    if not (login_indicators["hasLoginForm"] or login_indicators["hasSignInText"]):
+        return True  # No auth wall detected
+
+    print("  Auth wall detected — attempting login...")
+
+    # ── Step 1: Try to log in ──────────────────────────────────────────────────
+    async def _try_login():
+        email_el = await page.query_selector(
+            "input[type='email'], input[name='email'], input[id*='email' i], input[placeholder*='email' i]"
+        )
+        pwd_el = await page.query_selector(
+            "input[type='password'], input[name='password'], input[id*='password' i]"
+        )
+        if not email_el or not pwd_el:
+            return False
+
+        await email_el.fill(APPLICANT_EMAIL)
+        await page.wait_for_timeout(300)
+        await pwd_el.fill(EXTERNAL_SITE_PASS)
+        await page.wait_for_timeout(300)
+
+        # Click submit / sign-in button
+        clicked = await page.evaluate("""() => {
+            for (const btn of document.querySelectorAll('button, input[type="submit"]')) {
+                const t = (btn.innerText || btn.value || '').trim().toLowerCase();
+                if (t.includes('sign in') || t.includes('log in') || t.includes('login') || t === 'submit') {
+                    btn.click(); return true;
+                }
+            }
+            // Fallback: any submit button
+            const sub = document.querySelector('button[type="submit"], input[type="submit"]');
+            if (sub) { sub.click(); return true; }
+            return false;
+        }""")
+        if not clicked:
+            return False
+
+        await page.wait_for_timeout(3000)
+
+        # Check if still on auth page (wrong password / unrecognised account)
+        still_auth = await page.evaluate("""() => {
+            return !!document.querySelector('input[type="password"]');
+        }""")
+        return not still_auth
+
+    login_ok = await _try_login()
+    if login_ok:
+        print("  ✅ Logged in to external site")
+        return True
+
+    print("  Login failed — attempting account creation...")
+
+    # ── Step 2: Try to sign up ─────────────────────────────────────────────────
+    # Look for a "Sign up" / "Create account" link or tab
+    clicked_signup = await page.evaluate("""() => {
+        for (const el of document.querySelectorAll('a, button')) {
+            const t = (el.innerText || '').trim().toLowerCase();
+            if (t.includes('sign up') || t.includes('create account') || t.includes('register') || t.includes('new user')) {
+                el.click(); return true;
+            }
+        }
+        return false;
+    }""")
+
+    if clicked_signup:
+        await page.wait_for_timeout(2000)
+
+    # Fill signup form fields (name + email + password + confirm password)
+    async def fill_signup_field(selectors, value):
+        for sel in selectors:
+            el = await page.query_selector(sel)
+            if el:
+                try:
+                    current = await el.input_value()
+                    if not current.strip():
+                        await el.fill(value)
+                except Exception:
+                    pass
+                return
+
+    await fill_signup_field([
+        "input#first_name", "input[name='first_name']", "input[placeholder*='First' i]",
+    ], APPLICANT_FIRST)
+    await fill_signup_field([
+        "input#last_name", "input[name='last_name']", "input[placeholder*='Last' i]",
+    ], APPLICANT_LAST)
+    await fill_signup_field([
+        "input#name", "input[name='name']", "input[placeholder*='Full name' i]",
+    ], f"{APPLICANT_FIRST} {APPLICANT_LAST}")
+    await fill_signup_field([
+        "input[type='email']", "input[name='email']", "input[id*='email' i]",
+    ], APPLICANT_EMAIL)
+
+    # Fill all password fields (password + confirm password)
+    pwd_fields = await page.query_selector_all("input[type='password']")
+    for pwd_el in pwd_fields:
+        try:
+            current = await pwd_el.input_value()
+            if not current.strip():
+                await pwd_el.fill(EXTERNAL_SITE_PASS)
+        except Exception:
+            pass
+
+    await page.wait_for_timeout(300)
+
+    # Submit the signup form
+    submitted = await page.evaluate("""() => {
+        for (const btn of document.querySelectorAll('button, input[type="submit"]')) {
+            const t = (btn.innerText || btn.value || '').trim().toLowerCase();
+            if (t.includes('sign up') || t.includes('register') || t.includes('create') || t === 'submit') {
+                btn.click(); return true;
+            }
+        }
+        const sub = document.querySelector('button[type="submit"], input[type="submit"]');
+        if (sub) { sub.click(); return true; }
+        return false;
+    }""")
+
+    if submitted:
+        await page.wait_for_timeout(4000)
+        # Check if auth wall is gone
+        still_auth = await page.evaluate("() => !!document.querySelector('input[type=\"password\"]')")
+        if not still_auth:
+            print("  ✅ Account created and signed in")
+            return True
+
+    print("  ⚠️ Could not get past auth wall — will attempt form fill anyway")
+    return False
+
+
+async def _fill_standard_fields(page, resume_pdf=None, cover_letter=None):
+    """Fill common applicant fields (name, email, phone, resume) on any ATS form."""
+    async def try_fill(selectors, value):
+        if not value:
+            return
+        for sel in selectors:
+            el = await page.query_selector(sel)
+            if el:
+                try:
+                    current = await el.input_value()
+                    if not current.strip():
+                        await el.fill(value)
+                except Exception:
+                    pass
+                return
+
+    await try_fill([
+        "input#first_name", "input[name='first_name']",
+        "input[autocomplete='given-name']", "input[placeholder*='First' i]",
+    ], APPLICANT_FIRST)
+
+    await try_fill([
+        "input#last_name", "input[name='last_name']",
+        "input[autocomplete='family-name']", "input[placeholder*='Last' i]",
+    ], APPLICANT_LAST)
+
+    # Single full-name field (Lever style)
+    await try_fill([
+        "input#name", "input[name='name']", "input[name='full_name']",
+        "input[autocomplete='name']", "input[placeholder*='Full name' i]",
+    ], f"{APPLICANT_FIRST} {APPLICANT_LAST}")
+
+    await try_fill([
+        "input#email", "input[name='email']", "input[type='email']",
+        "input[autocomplete='email']",
+    ], APPLICANT_EMAIL)
+
+    await try_fill([
+        "input#phone", "input[name='phone']", "input[type='tel']",
+        "input[autocomplete='tel']", "input[placeholder*='Phone' i]",
+    ], APPLICANT_PHONE)
+
+    await try_fill([
+        "input#linkedin_profile", "input[name='linkedin_profile']",
+        "input[name='urls[LinkedIn]']", "input[placeholder*='LinkedIn' i]",
+        "input[aria-label*='LinkedIn' i]",
+    ], APPLICANT_LINKEDIN)
+
+    if resume_pdf:
+        file_input = await page.query_selector("input[type='file']")
+        if file_input:
+            try:
+                await file_input.set_input_files(resume_pdf)
+                await page.wait_for_timeout(2000)
+                print("  ✅ Uploaded resume to external form")
+            except Exception as e:
+                print(f"  ⚠️ Resume upload failed on external form: {e}")
+
+    if cover_letter:
+        cover_el = await page.query_selector(
+            "textarea#cover_letter, textarea[name='cover_letter'], "
+            "textarea[name='comments'], textarea[id*='cover' i], "
+            "textarea[placeholder*='cover' i], textarea[placeholder*='message' i]"
+        )
+        if cover_el:
+            try:
+                current = await cover_el.input_value()
+                if not current.strip():
+                    await cover_el.fill(cover_letter)
+            except Exception:
+                pass
+
+
+async def _try_submit_external(page) -> bool:
+    """Click the submit button on an external ATS form."""
+    await page.wait_for_timeout(500)
+    clicked = await page.evaluate("""() => {
+        for (const sel of ['button[type="submit"]', 'input[type="submit"]',
+                            'button[data-qa="btn-submit"]']) {
+            const btn = document.querySelector(sel);
+            if (btn && btn.offsetParent) { btn.click(); return btn.innerText || btn.value || 'submit'; }
+        }
+        for (const btn of document.querySelectorAll('button')) {
+            const t = (btn.innerText || '').trim().toLowerCase();
+            if ((t.includes('submit') || t === 'apply') && btn.offsetParent) {
+                btn.click(); return t;
+            }
+        }
+        return null;
+    }""")
+    if clicked:
+        await page.wait_for_timeout(3000)
+        return True
+    return False
+
+
+# ATS domains we can fill automatically
+_HANDLED_ATS = (
+    "greenhouse.io", "lever.co", "smartrecruiters.com",
+    "applytojob.com", "breezy.hr", "bamboohr.com",
+)
+
+
+async def apply_external(page, job, resume_pdf=None, cover_letter=None) -> str:
+    """
+    Attempt to apply on an external ATS page.
+    Returns "applied" if submitted, or "manual" if the user must apply manually
+    (a Telegram notification with the URL is sent in that case).
+    """
+    url = page.url
+    print(f"  External redirect: {url}")
+
+    if any(ats in url for ats in _HANDLED_ATS):
+        try:
+            await page.wait_for_selector(
+                "form, input[type='email'], input[name='email'], input[type='password']",
+                timeout=15000,
+            )
+
+            await _handle_external_auth(page)
+
+            await page.wait_for_selector(
+                "form, input[type='email'], input[name='email']", timeout=10000
+            )
+            await page.wait_for_timeout(2000)
+
+            await _fill_standard_fields(page, resume_pdf, cover_letter)
+            await page.wait_for_timeout(1000)
+
+            # Use Claude to answer any extra questions (resume already uploaded above)
+            resume_uploaded = [True]
+            await _fill_form_step(page, job, None, resume_uploaded)
+
+            if await _try_submit_external(page):
+                print(f"  ✅ Submitted on external ATS: {url}")
+                return "applied"
+        except Exception as e:
+            print(f"  External ATS error: {e}")
+
+    send_telegram(
+        f"🔗 *External Apply Required*\n"
+        f"*{job['title']}* at *{job['company']}*\n\n"
+        f"Could not auto-apply — please apply manually:\n{url}"
+    )
+    return "manual"
+
+
+async def apply_to_job(page, job, resume_pdf=None, cover_letter=None):
+    """Apply to a single Easy Apply job, uploading tailored PDF and filling form fields."""
+    # Attach PDF/cover_letter as job metadata so helpers can access them
+    job = {**job, "_resume_pdf": resume_pdf, "_cover_letter": cover_letter}
+    resume_uploaded = [False]  # mutable flag shared with _fill_form_step
+
     try:
         await page.goto(job["url"], wait_until="domcontentloaded")
         await page.wait_for_timeout(3000)
 
-        # Find Easy Apply button via aria-label (works regardless of hashed CSS classes)
         apply_btn = (
             await page.query_selector("button[aria-label='Easy Apply to this job']") or
             await page.query_selector("button[aria-label*='Easy Apply']")
@@ -327,23 +812,36 @@ async def apply_to_job(page, job):
         if not apply_btn:
             all_btns = await page.evaluate("() => Array.from(document.querySelectorAll('button')).map(b => b.getAttribute('aria-label') || b.innerText.trim()).filter(t => t).slice(0, 15)")
             print(f"  No Easy Apply button for {job['title']}. Buttons: {all_btns}")
-            return False
+            return "failed"
 
         print(f"  Found Easy Apply button for {job['title']}, clicking...")
+        pages_before = len(page.context.pages)
         await apply_btn.click()
         await page.wait_for_timeout(2000)
 
-        # Skip if redirected off LinkedIn (third-party application site)
-        if 'linkedin.com' not in page.url:
-            print(f"  Redirected to third-party site: {page.url} — skipping")
-            return False
+        # Handle new-tab redirect (button opened external site in a new tab)
+        if len(page.context.pages) > pages_before:
+            new_tab = page.context.pages[-1]
+            await new_tab.wait_for_load_state("domcontentloaded")
+            await new_tab.wait_for_timeout(1000)
+            if 'linkedin.com' not in new_tab.url:
+                result = await apply_external(new_tab, job, resume_pdf, cover_letter)
+                await new_tab.close()
+                return result
 
-        # Click through all Easy Apply steps using LinkedIn's pre-filled data
+        # Handle same-page redirect
+        if 'linkedin.com' not in page.url:
+            return await apply_external(page, job, resume_pdf, cover_letter)
+
         review_count = 0
+        filled_labels: set = set()
         for step in range(30):
             await page.wait_for_timeout(1500)
 
-            # After hitting Review twice without Submit, scroll down and look harder for Submit
+            # Fill fields before advancing to next step; filled_labels prevents re-answering sidebar fields
+            await _fill_form_step(page, job, cover_letter, resume_uploaded, filled_labels)
+            await page.wait_for_timeout(500)
+
             if review_count >= 2:
                 await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
                 await page.wait_for_timeout(500)
@@ -379,22 +877,22 @@ async def apply_to_job(page, job):
             if clicked == 'submit':
                 await page.wait_for_timeout(2000)
                 print(f"  ✅ Applied to {job['title']} at {job['company']}")
-                return True
+                return "applied"
 
             if clicked == 'done':
                 print(f"  ✅ Applied to {job['title']} at {job['company']}")
-                return True
+                return "applied"
 
             if clicked is None:
                 all_btns = await page.evaluate("() => Array.from(document.querySelectorAll('button')).map(b => b.getAttribute('aria-label') || b.innerText.trim()).filter(t => t).slice(0,10)")
                 print(f"  Step {step}: no nav button found — {all_btns}")
                 break
 
-        return False
+        return "failed"
 
     except Exception as e:
         print(f"  ❌ Error applying to {job['title']}: {e}")
-        return False
+        return "failed"
 
 
 async def find_and_connect_recruiter(page, job):
@@ -456,6 +954,174 @@ async def find_and_connect_recruiter(page, job):
         return None
 
 
+# ── Follow-up ────────────────────────────────────────────────────────────────
+
+def get_followup_candidates():
+    """Jobs applied 3+ days ago with a recruiter found, no follow-up sent yet."""
+    conn = sqlite3.connect(DB_PATH)
+    rows = conn.execute("""
+        SELECT id, title, company, recruiter
+        FROM jobs
+        WHERE status = 'applied'
+          AND follow_up_sent = 0
+          AND recruiter IS NOT NULL
+          AND applied_at <= datetime('now', '-3 days')
+    """).fetchall()
+    conn.close()
+    return [{"id": r[0], "title": r[1], "company": r[2], "recruiter": r[3]} for r in rows]
+
+
+def mark_followup_sent(job_id):
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("UPDATE jobs SET follow_up_sent=1 WHERE id=?", (job_id,))
+    conn.commit()
+    conn.close()
+
+
+async def send_followups():
+    """Send LinkedIn follow-up messages to recruiters 3 days after applying."""
+    init_db()
+    candidates = get_followup_candidates()
+    if not candidates:
+        send_telegram("📭 No follow-ups due today.")
+        return
+
+    send_telegram(f"📨 Sending *{len(candidates)} follow-up message(s)*...")
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-blink-features=AutomationControlled", "--disable-dev-shm-usage"]
+        )
+        context = await browser.new_context(
+            user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            viewport={"width": 1280, "height": 800},
+        )
+        await context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
+        page = await context.new_page()
+        await load_session(context)
+        await page.goto("https://www.linkedin.com/feed")
+        await page.wait_for_timeout(2000)
+
+        if "login" in page.url or "authwall" in page.url:
+            send_telegram("⚠️ LinkedIn session expired — follow-ups skipped.")
+            await browser.close()
+            return
+
+        sent = 0
+        for job in candidates:
+            recruiter_name = job["recruiter"].split()[0]
+            message = (
+                f"Hi {recruiter_name}, I wanted to follow up on my application for "
+                f"the {job['title']} role at {job['company']}. "
+                f"I'm very interested and would love to discuss how my .NET/AWS/Python background fits. "
+                f"Happy to connect at your convenience!"
+            )[:300]
+
+            try:
+                # Search for the recruiter by name + company and send an InMail/message
+                search_url = (
+                    f"https://www.linkedin.com/search/results/people/?"
+                    f"keywords={job['recruiter'].replace(' ', '%20')}+{job['company'].replace(' ', '%20')}"
+                )
+                await page.goto(search_url, wait_until="domcontentloaded")
+                await page.wait_for_timeout(3000)
+
+                # Find the recruiter card and click Message if connected, else skip
+                cards = await page.query_selector_all(".reusable-search__result-container")
+                for card in cards[:3]:
+                    name_el = await card.query_selector(".entity-result__title-text")
+                    if not name_el:
+                        continue
+                    name = (await name_el.inner_text()).strip().split("\n")[0]
+                    if job["recruiter"].split()[0].lower() not in name.lower():
+                        continue
+
+                    msg_btn = await card.query_selector("button[aria-label*='Message']")
+                    if not msg_btn:
+                        break
+
+                    await msg_btn.click()
+                    await page.wait_for_timeout(2000)
+
+                    msg_box = await page.query_selector(".msg-form__contenteditable, div[role='textbox']")
+                    if msg_box:
+                        await msg_box.click()
+                        await msg_box.type(message, delay=30)
+                        await page.wait_for_timeout(1000)
+
+                        send_btn = await page.query_selector("button.msg-form__send-button, button[aria-label*='Send']")
+                        if send_btn:
+                            await send_btn.click()
+                            await page.wait_for_timeout(1000)
+                            mark_followup_sent(job["id"])
+                            sent += 1
+                            send_telegram(f"📨 Follow-up sent to *{job['recruiter']}* @ {job['company']}")
+                    break
+
+            except Exception as e:
+                print(f"  Follow-up error for {job['company']}: {e}")
+
+            await asyncio.sleep(3)
+
+        await browser.close()
+
+    send_telegram(f"✅ Follow-ups done — sent *{sent}/{len(candidates)}*.")
+
+
+# ── Relevance filter ─────────────────────────────────────────────────────────
+
+SPAM_COMPANIES = {
+    "synergisticit", "revature", "infosys bpm", "cognizant bps",
+    "tata consultancy", "wipro", "hcl technologies", "kforce",
+    "tek systems", "teksystems", "apex systems",
+    "james search group", "search group", "staffing group",
+    "recruiting group", "talent group", "my friend",
+}
+
+SPAM_TITLE_KEYWORDS = {
+    "equity only", "equity +", "equity+", "unpaid", "volunteer",
+    "founding engineer", "co-founder", "founding team",
+}
+
+def is_relevant_job(job: dict) -> bool:
+    """Quick Claude check — returns True if the job fits Akshay's profile."""
+    company_lower = job["company"].lower()
+    title_lower   = job["title"].lower()
+
+    if any(spam in company_lower for spam in SPAM_COMPANIES):
+        print(f"  Blocked spam company: {job['company']}")
+        return False
+
+    if any(kw in title_lower for kw in SPAM_TITLE_KEYWORDS):
+        print(f"  Blocked spam title: {job['title']}")
+        return False
+
+    import anthropic as _anthropic
+    from dotenv import dotenv_values as _dv
+    from pathlib import Path as _Path
+    _key = _dv(_Path.home() / ".env").get("ANTHROPIC_API_KEY")
+    client = _anthropic.Anthropic(api_key=_key)
+
+    prompt = f"""Is this job a good fit for Akshay Mittapally? Reply YES or NO only.
+
+Job: {job['title']} at {job['company']}
+
+GOOD FIT: mid/senior software engineer, backend engineer, cloud/platform/DevOps engineer, ML/AI engineer, .NET, Python, AWS, Kafka, Kubernetes roles.
+BAD FIT: Java-only, Data Analyst, QA/testing, sales, non-tech, staffing agency, restaurant/food/retail company, equity-only startup, junior roles, recruiting firm."""
+
+    try:
+        resp = client.messages.create(
+            model="claude-haiku-4-5-20251001",
+            max_tokens=5,
+            messages=[{"role": "user", "content": prompt}]
+        )
+        return resp.content[0].text.strip().upper().startswith("Y")
+    except Exception as e:
+        print(f"  Relevance check error: {e} — allowing job through")
+        return True
+
+
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 async def find_jobs():
@@ -503,6 +1169,11 @@ async def find_jobs():
             jobs = await search_jobs(page, keyword)
             for job in jobs:
                 if not already_seen(job["id"]):
+                    if not is_relevant_job(job):
+                        save_job(job)
+                        update_job_status(job["id"], "skipped")
+                        print(f"  Filtered irrelevant: {job['title']} @ {job['company']}")
+                        continue
                     save_job(job)
                     send_job_for_approval(job)
                     new_jobs += 1
@@ -545,34 +1216,42 @@ async def apply_approved():
 
         applied = 0
         for job in approved:
-            # 1. Tailor resume before applying
+            resume_pdf = None
+            cover_letter = None
+
+            # 1. Tailor resume + generate PDF + cover letter
             try:
                 from resume_tailor import tailor_for_job
-                tailored = tailor_for_job(job, str(SESSION_FILE))
-                if tailored:
-                    # Save to DB
+                tailored_text, resume_pdf, cover_letter = await tailor_for_job(job, str(SESSION_FILE))
+                if tailored_text:
                     conn = sqlite3.connect(DB_PATH)
-                    conn.execute("UPDATE jobs SET tailored_resume=? WHERE id=?", (tailored, job["id"]))
+                    conn.execute("UPDATE jobs SET tailored_resume=? WHERE id=?", (tailored_text, job["id"]))
                     conn.commit()
                     conn.close()
                     send_telegram(
                         f"📄 *Tailored Resume for {job['title']} @ {job['company']}*\n\n"
-                        f"```\n{tailored[:800]}...\n```\n_(full version saved)_"
+                        f"```\n{tailored_text[:600]}...\n```\n"
+                        f"_{('PDF ready for upload' if resume_pdf else 'PDF unavailable')}_"
                     )
+                if cover_letter:
+                    send_telegram(f"✉️ *Cover Letter*: _{cover_letter}_")
             except Exception as e:
                 print(f"  Resume tailor error: {e}")
 
-            # 2. Apply
+            # 2. Apply with tailored PDF + cover letter
             try:
-                success = await apply_to_job(page, job)
-                status = "applied" if success else "failed"
+                result = await apply_to_job(page, job, resume_pdf=resume_pdf, cover_letter=cover_letter)
             except Exception as e:
                 print(f"  Apply error for {job['title']}: {e}")
-                status = "failed"
-                success = False
+                result = "failed"
+            finally:
+                if resume_pdf:
+                    Path(resume_pdf).unlink(missing_ok=True)
+
+            status = result if result in ("applied", "manual") else "failed"
             update_job_status(job["id"], status)
 
-            if success:
+            if result == "applied":
                 applied += 1
                 send_telegram(f"✅ Applied: *{job['title']}* at {job['company']}")
 
@@ -590,8 +1269,10 @@ async def apply_approved():
                         send_telegram(f"🤝 Connection request sent to recruiter at *{job['company']}*")
                 except Exception as e:
                     print(f"  Recruiter outreach error: {e}")
+            elif result == "manual":
+                pass  # apply_external already sent the Telegram notification with the URL
             else:
-                send_telegram(f"⚠️ Skipped *{job['title']}* at {job['company']} — redirects to external site.")
+                send_telegram(f"❌ Failed to apply to *{job['title']}* at {job['company']}")
 
             await asyncio.sleep(5)
 
@@ -642,16 +1323,26 @@ async def auto_apply():
             await browser.close()
             return
 
-        # Phase 1: find all new jobs
+        # Phase 1: find all new relevant jobs
         new_jobs = []
+        filtered = 0
         for keyword in JOB_KEYWORDS:
             jobs = await search_jobs(page, keyword)
             for job in jobs:
                 if not already_seen(job["id"]):
+                    if not is_relevant_job(job):
+                        save_job(job)
+                        update_job_status(job["id"], "skipped")
+                        filtered += 1
+                        print(f"  Filtered: {job['title']} @ {job['company']}")
+                        continue
                     save_job(job)
                     update_job_status(job["id"], "approved")
                     new_jobs.append(job)
                     await asyncio.sleep(1)
+
+        if filtered:
+            send_telegram(f"🚫 Filtered *{filtered} irrelevant jobs* (Java-only, staffing agency, QA, etc.)")
 
         if not new_jobs:
             send_telegram("💼 *Auto Apply*\nNo new Easy Apply jobs found.")
@@ -660,19 +1351,35 @@ async def auto_apply():
 
         send_telegram(f"💼 Found *{len(new_jobs)} new jobs* — applying now, no approval needed...")
 
-        # Phase 2: apply immediately using LinkedIn's default resume
+        # Phase 2: tailor + apply immediately
         applied = 0
         for job in new_jobs:
+            resume_pdf = None
+            cover_letter = None
             try:
-                success = await apply_to_job(page, job)
-                status = "applied" if success else "failed"
+                from resume_tailor import tailor_for_job
+                tailored_text, resume_pdf, cover_letter = await tailor_for_job(job, str(SESSION_FILE))
+                if tailored_text:
+                    conn = sqlite3.connect(DB_PATH)
+                    conn.execute("UPDATE jobs SET tailored_resume=? WHERE id=?", (tailored_text, job["id"]))
+                    conn.commit()
+                    conn.close()
+            except Exception as e:
+                print(f"  Tailor error for {job['title']}: {e}")
+
+            try:
+                result = await apply_to_job(page, job, resume_pdf=resume_pdf, cover_letter=cover_letter)
             except Exception as e:
                 print(f"  Apply error for {job['title']}: {e}")
-                status = "failed"
-                success = False
+                result = "failed"
+            finally:
+                if resume_pdf:
+                    Path(resume_pdf).unlink(missing_ok=True)
+
+            status = result if result in ("applied", "manual") else "failed"
             update_job_status(job["id"], status)
 
-            if success:
+            if result == "applied":
                 applied += 1
                 send_telegram(f"✅ Applied: *{job['title']}* at {job['company']}")
                 try:
@@ -685,8 +1392,10 @@ async def auto_apply():
                         send_telegram(f"🤝 Recruiter outreach sent at *{job['company']}*")
                 except Exception as e:
                     print(f"  Recruiter error: {e}")
+            elif result == "manual":
+                pass  # apply_external already sent the Telegram notification with the URL
             else:
-                send_telegram(f"⚠️ Skipped *{job['title']}* at {job['company']} — redirects to external site.")
+                send_telegram(f"❌ Failed to apply to *{job['title']}* at {job['company']}")
 
             await asyncio.sleep(5)
 
@@ -709,6 +1418,8 @@ if __name__ == "__main__":
         asyncio.run(apply_approved())
     elif cmd == "autoapply":
         asyncio.run(auto_apply())
+    elif cmd == "followup":
+        asyncio.run(send_followups())
     elif cmd == "poll":
         poll_approvals()
     elif cmd == "login":
