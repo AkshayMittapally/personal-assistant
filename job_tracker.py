@@ -7,15 +7,15 @@ Job Application Tracker
 """
 
 import sqlite3
-import requests
+import threading
+import anthropic
 from datetime import datetime
 from pathlib import Path
 from dotenv import dotenv_values
 
-config = dotenv_values(Path.home() / ".env")
-TELEGRAM_TOKEN = config.get("TELEGRAM_BOT_TOKEN")
-TELEGRAM_CHAT  = config.get("TELEGRAM_CHAT_ID")
-DB_PATH        = Path(__file__).parent / "applied_jobs.db"
+config        = dotenv_values(Path.home() / ".env")
+ANTHROPIC_KEY = config.get("ANTHROPIC_API_KEY")
+DB_PATH       = Path(__file__).parent / "applied_jobs.db"
 
 STAGES = ["applied", "phone_screen", "interview", "offer", "rejected", "withdrawn"]
 
@@ -131,6 +131,43 @@ def send_daily_summary():
     send_telegram(report)
 
 
+def send_interview_prep(job_id: str, title: str, company: str):
+    """Generate 8 interview questions + talking points and send to Jobs topic."""
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        row = conn.execute(
+            "SELECT tailored_resume, url FROM jobs WHERE id=?", (job_id,)
+        ).fetchone()
+        conn.close()
+        context = row[0] if row and row[0] else ""
+
+        client = anthropic.Anthropic(api_key=ANTHROPIC_KEY)
+        prompt = f"""Generate 8 likely interview questions for Akshay applying to {title} at {company}.
+
+Akshay's profile: Software Engineer, 3 years exp, .NET/C#/Python/AWS/Kafka/Kubernetes/Terraform, MS CS (2024), ML projects (FinBERT, XGBoost).
+
+Job context (tailored resume keywords):
+{context[:2000] if context else "No JD stored — use job title as context."}
+
+For each question provide one punchy talking point Akshay should hit.
+Format EXACTLY as:
+1. *Question text?*
+   → Talking point
+
+Return all 8, no preamble."""
+
+        resp = client.messages.create(
+            model="claude-haiku-4-5-20251001",
+            max_tokens=1024,
+            messages=[{"role": "user", "content": prompt}]
+        )
+        body = resp.content[0].text.strip()
+        from telegram_topics import send_jobs
+        send_jobs(f"🎯 *Interview Prep — {title} @ {company}*\n\n{body}")
+    except Exception as e:
+        print(f"Interview prep error: {e}")
+
+
 def handle_update_command(text):
     """
     Parse: /update <job_id_suffix> <stage> [note]
@@ -169,6 +206,12 @@ def handle_update_command(text):
     msg = f"{emoji} Updated *{title}* @ {company}\nStage: `{new_stage}`"
     if note:
         msg += f"\nNote: _{note}_"
+
+    if new_stage == "interview":
+        import threading
+        threading.Thread(target=send_interview_prep, args=(job_id, title, company), daemon=True).start()
+        msg += "\n\n🎯 Generating interview prep questions..."
+
     return msg
 
 

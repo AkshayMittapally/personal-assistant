@@ -74,10 +74,8 @@ Guidelines:
 
 
 def send_telegram(message):
-    requests.post(
-        f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
-        json={"chat_id": TELEGRAM_CHAT, "text": message, "parse_mode": "Markdown"}
-    )
+    from telegram_topics import send_chat
+    send_chat(message)
 
 
 def post_from_topic(topic):

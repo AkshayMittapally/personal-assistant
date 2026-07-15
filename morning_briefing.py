@@ -19,8 +19,6 @@ config = dotenv_values(Path.home() / ".env")
 GMAIL_ADDRESS  = config.get("GMAIL_ADDRESS", "akshayreddy2022@gmail.com")
 GMAIL_APP_PASS = config.get("GMAIL_APP_PASSWORD")
 ANTHROPIC_KEY  = config.get("ANTHROPIC_API_KEY")
-TELEGRAM_TOKEN = config.get("TELEGRAM_BOT_TOKEN")
-TELEGRAM_CHAT  = config.get("TELEGRAM_CHAT_ID")
 
 
 def fetch_overnight_emails():
@@ -98,17 +96,78 @@ Keep it under 250 words. Be concise and friendly.
     return message.content[0].text
 
 
+def get_job_stats() -> str:
+    """Pull weekly + pipeline stats from applied_jobs.db."""
+    try:
+        import sqlite3
+        db = Path(__file__).parent / "applied_jobs.db"
+        if not db.exists():
+            return ""
+        conn = sqlite3.connect(db)
+
+        # Applied this week
+        week_applied = conn.execute("""
+            SELECT COUNT(*) FROM jobs
+            WHERE status = 'applied'
+              AND applied_at >= datetime('now', '-7 days')
+        """).fetchone()[0]
+
+        # All-time pipeline
+        pipeline = conn.execute("""
+            SELECT stage, COUNT(*) FROM jobs
+            WHERE status = 'applied'
+            GROUP BY stage
+        """).fetchall()
+
+        # Total applied all-time
+        total = conn.execute("SELECT COUNT(*) FROM jobs WHERE status='applied'").fetchone()[0]
+
+        # Follow-ups due (applied 3+ days ago, no follow-up, recruiter known)
+        followups_due = conn.execute("""
+            SELECT COUNT(*) FROM jobs
+            WHERE status = 'applied'
+              AND follow_up_sent = 0
+              AND recruiter IS NOT NULL
+              AND applied_at <= datetime('now', '-3 days')
+        """).fetchone()[0]
+
+        conn.close()
+
+        stage_map = {
+            "applied": "Applied", "phone_screen": "Phone Screen",
+            "interview": "Interview", "offer": "Offer", "rejected": "Rejected"
+        }
+        pipeline_lines = " | ".join(
+            f"{stage_map.get(s, s)}: {c}" for s, c in pipeline if s != "pending"
+        )
+
+        lines = [f"💼 *Job Pipeline*"]
+        lines.append(f"This week: *{week_applied}* applications | All-time: *{total}*")
+        if pipeline_lines:
+            lines.append(pipeline_lines)
+        if followups_due:
+            lines.append(f"⏰ *{followups_due}* follow-up(s) due — run /followup")
+        return "\n".join(lines)
+    except Exception as e:
+        print(f"Job stats error: {e}")
+        return ""
+
+
 def run():
-    from telegram_topics import send_daily, send_emails
+    from telegram_topics import send_daily, send_emails, send_jobs
     now = datetime.now().strftime("%A, %B %d %Y")
     print(f"Sending morning briefing for {now}...")
 
     emails        = fetch_overnight_emails()
     email_summary = summarize_emails(emails)
     calendar      = get_calendar_summary()
+    job_stats     = get_job_stats()
 
-    # Calendar events → Daily topic
-    send_daily(f"☀️ *Good Morning — {now}*\n\n{calendar}")
+    # Calendar events + job stats → Daily topic
+    daily_msg = f"☀️ *Good Morning — {now}*\n\n{calendar}"
+    if job_stats:
+        daily_msg += f"\n\n{job_stats}"
+    send_daily(daily_msg)
 
     # Email summary → Emails topic
     send_emails(f"📬 *Overnight Emails* ({len(emails)} unread)\n\n{email_summary}")

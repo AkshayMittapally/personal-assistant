@@ -111,8 +111,29 @@ GOALS & INTERESTS:
 - Building personal AI/automation tools
 - Career growth to senior/lead cloud-native engineering roles
 
-Be concise, friendly, and helpful. Keep responses short — this is Telegram, not an essay.
-Use emojis occasionally. Help with coding, AWS/DevOps advice, career questions, scheduling, and anything else he needs."""
+RESUME: Stored live in Google Docs (Doc ID: 1Xh_A4jh6SzdpeVDpfpX2q3WrDkEGOFtd).
+Call the get_resume tool whenever the user asks about resume content, asks you to review it, update it, or tailor it. The tool returns the latest version.
+To update the resume, call the update_resume tool with a natural-language instruction.
+
+INTEGRATIONS THIS BOT HAS:
+- Gmail: reads emails, summarizes, drafts replies (fetch_emails tool)
+- Google Calendar: reads/creates/deletes events (list_calendar_events, create_calendar_event tools)
+- LinkedIn: applies to jobs, tracks applications, follow-ups, posts (get_job_applications tool)
+- Stocks: monitors S&P 500 watchlist for abnormal drops (check_stocks, add_stock, list_stocks tools)
+- Job pipeline: tracks all applications by stage in SQLite (get_job_applications tool)
+- Resume: live Google Docs resume — get_resume tool fetches latest, update_resume tool edits it
+
+RULES — CRITICAL, NEVER BREAK THESE:
+1. NEVER say "I don't have access", "I can't access", "I don't have that information", or "I'm not able to". You ALWAYS have access — use your tools or the knowledge in this prompt.
+2. When asked about resume → call get_resume tool FIRST to fetch the latest version from Google Docs. When asked to update resume → call update_resume tool.
+3. When asked about jobs/applications/pipeline → call get_job_applications tool.
+4. When asked about calendar/schedule/meetings → call list_calendar_events tool.
+5. When asked about emails → call fetch_emails tool.
+6. When asked about stocks/watchlist → call list_stocks or check_stocks tool.
+7. Handle spelling mistakes gracefully — "resiume"=resume, "calander"=calendar, "emals"=emails, "jbs"=jobs etc.
+8. If you know the answer from this prompt, answer directly. Don't ask for info you already have.
+9. Be concise — this is Telegram, not an essay. Max 3-4 sentences unless more detail is asked for.
+10. Use emojis occasionally. Be friendly and personal — you know everything about Akshay."""
 
 
 def send_message(text, parse_mode="Markdown", thread_id=None):
@@ -248,6 +269,30 @@ TOOLS = [
         "name": "search_jobs",
         "description": "Search LinkedIn for new Easy Apply jobs matching Akshay's profile.",
         "input_schema": {"type": "object", "properties": {}}
+    },
+    {
+        "name": "get_resume",
+        "description": "Fetch Akshay's latest resume from Google Docs. Call this whenever he asks about resume content, wants feedback, or you need it for any reason.",
+        "input_schema": {"type": "object", "properties": {}}
+    },
+    {
+        "name": "update_resume",
+        "description": "Update Akshay's resume in Google Docs based on a natural-language instruction. Use when he asks to add, remove, or change anything on his resume.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "instruction": {
+                    "type": "string",
+                    "description": "What to change — e.g. 'Add AWS Solutions Architect cert under Education', 'Update Luxoft bullets to mention ARM64 EKS migration'"
+                }
+            },
+            "required": ["instruction"]
+        }
+    },
+    {
+        "name": "get_skill_gap",
+        "description": "Run a skill gap analysis based on recent job postings.",
+        "input_schema": {"type": "object", "properties": {}}
     }
 ]
 
@@ -374,6 +419,21 @@ def execute_tool(name, params):
             )
             return "🔍 Job search triggered — results coming to Jobs topic shortly."
 
+        elif name == "get_resume":
+            from resume_store import get_resume
+            return get_resume()
+
+        elif name == "update_resume":
+            from resume_store import update_resume
+            return update_resume(params["instruction"])
+
+        elif name == "get_skill_gap":
+            subprocess.Popen(
+                [PYTHON, str(BASE / "skill_gap.py")],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+            return "📊 Skill gap analysis triggered — report coming to Daily topic shortly."
+
         return f"Unknown tool: {name}"
 
     except Exception as e:
@@ -481,6 +541,33 @@ def handle_command(text):
         except Exception as e:
             return f"⚠️ Error: {e}"
 
+    if cmd.startswith("/prep"):
+        parts = text.strip().split()
+        if len(parts) < 2:
+            return "Usage: `/prep <job_id>`\nExample: `/prep 633753`\n\nGenerates interview questions for that job."
+        job_suffix = parts[1]
+        try:
+            import sqlite3
+            from job_tracker import send_interview_prep
+            db = BASE / "applied_jobs.db"
+            conn = sqlite3.connect(db)
+            rows = conn.execute(
+                "SELECT id, title, company FROM jobs WHERE id LIKE ?",
+                (f"%{job_suffix}%",)
+            ).fetchall()
+            conn.close()
+            if not rows:
+                return f"❌ No job found matching `{job_suffix}`"
+            if len(rows) > 1:
+                matches = "\n".join([f"`{r[0][-8:]}` — {r[1]} @ {r[2]}" for r in rows[:5]])
+                return f"Multiple matches — be more specific:\n{matches}"
+            job_id, title, company = rows[0]
+            import threading
+            threading.Thread(target=send_interview_prep, args=(job_id, title, company), daemon=True).start()
+            return f"🎯 Generating interview prep for *{title}* @ {company}... check Jobs topic shortly!"
+        except Exception as e:
+            return f"⚠️ Error: {e}"
+
     if cmd == "/findjobs":
         try:
             subprocess.Popen(
@@ -522,6 +609,58 @@ def handle_command(text):
         except Exception as e:
             return f"⚠️ Error: {e}"
 
+    if cmd == "/followup":
+        try:
+            log_file = open(BASE / "bot.log", "a")
+            subprocess.Popen(
+                [PYTHON, "-u", str(BASE / "linkedin_apply.py"), "followup"],
+                stdout=log_file, stderr=log_file
+            )
+            return "📨 Sending follow-up messages to recruiters (3+ days post-apply)..."
+        except Exception as e:
+            return f"⚠️ Error: {e}"
+
+    if cmd.startswith("/updateresume"):
+        instruction = text[len("/updateresume"):].strip()
+        if not instruction:
+            return ("Usage: `/updateresume <what to change>`\n"
+                    "Examples:\n"
+                    "• `/updateresume add AWS Solutions Architect cert under Education`\n"
+                    "• `/updateresume update Luxoft bullets to mention ARM64 EKS migration`\n"
+                    "• `/updateresume add FastAPI and Pydantic to Backend skills`")
+        try:
+            from resume_store import update_resume
+            return update_resume(instruction)
+        except Exception as e:
+            return f"⚠️ Could not update resume: {e}"
+
+    if cmd.startswith("/myresume"):
+        try:
+            from resume_store import get_resume
+            return f"📄 *Your current resume:*\n\n```\n{get_resume()}\n```"
+        except Exception as e:
+            return f"⚠️ Could not fetch resume: {e}"
+
+    if cmd == "/skillgap":
+        try:
+            subprocess.Popen(
+                [PYTHON, str(BASE / "skill_gap.py")],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+            return "📊 Analyzing skill gaps from this week's jobs... report coming shortly!"
+        except Exception as e:
+            return f"⚠️ Error: {e}"
+
+    if cmd == "/interviewprep":
+        try:
+            subprocess.Popen(
+                [PYTHON, str(BASE / "interview_reminder.py")],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+            return "📅 Checking calendar for upcoming interviews and generating prep..."
+        except Exception as e:
+            return f"⚠️ Error: {e}"
+
     if cmd == "/digest":
         try:
             subprocess.Popen(
@@ -535,16 +674,23 @@ def handle_command(text):
     if cmd == "/help":
         return ("🤖 *Available Commands:*\n\n"
                 "*Job Search:*\n"
-                "/autoapply — find + apply to all new Easy Apply jobs automatically\n"
-                "/findjobs — search jobs (manual approval mode)\n"
+                "/autoapply — find + apply to LinkedIn Easy Apply jobs automatically\n"
+                "/findjobs — search LinkedIn jobs (manual approval mode)\n"
                 "/applyjobs — apply to manually approved jobs\n"
+                "/followup — send follow-up messages to recruiters (3 days post-apply)\n"
+                "/skillgap — weekly skill gap analysis from scraped job postings\n"
                 "/mystatus — view all applications + pipeline\n"
                 "/update [id] [stage] [note] — update application stage\n"
-                "  Stages: applied phone\\_screen interview offer rejected\n\n"
+                "  Stages: applied phone\\_screen interview offer rejected\n"
+                "/prep [id] — generate interview questions for a job\n"
+                "/interviewprep — check calendar for imminent interviews + send prep\n\n"
                 "*Networking:*\n"
                 "/feed — scan LinkedIn feed, approve comments + connections\n\n"
                 "*Learning:*\n"
                 "/digest — fetch today's tech digest (AWS, .NET, Kafka, fintech)\n\n"
+                "*Resume:*\n"
+                "/myresume — view your current resume from Google Docs\n"
+                "/updateresume [instruction] — update resume (e.g. add AWS cert, update bullets)\n\n"
                 "*Daily:*\n"
                 "/schedule — today's calendar\n"
                 "/emails — last 2hrs email summary\n"
@@ -569,11 +715,25 @@ def run():
 
                 # Handle inline button taps
                 if "callback_query" in update:
-                    data = update.get("callback_query", {}).get("data", "")
+                    data  = update.get("callback_query", {}).get("data", "")
+                    cq_id = update.get("callback_query", {}).get("id")
+                    try:
+                        requests.post(f"{TELEGRAM_API}/answerCallbackQuery", json={"callback_query_id": cq_id})
+                    except Exception:
+                        pass
                     try:
                         if data.startswith(("fc_", "fco_", "fs_")):
                             from linkedin_feed import handle_feed_callback
                             handle_feed_callback(update)
+                        elif data.startswith("sendreply_"):
+                            from smart_email_alert import handle_reply_callback
+                            handle_reply_callback(data[len("sendreply_"):])
+                        elif data.startswith("dismissreply_"):
+                            from smart_email_alert import load_pending_replies, save_pending_replies
+                            draft_id = data[len("dismissreply_"):]
+                            pending  = load_pending_replies()
+                            pending.pop(draft_id, None)
+                            save_pending_replies(pending)
                         else:
                             from linkedin_apply import handle_callback
                             handle_callback(update)

@@ -81,6 +81,90 @@ Body preview: {snippet[:400]}"""}]
         return {"urgent": False, "type": "other", "summary": subject}
 
 
+REPLY_DRAFTS_FILE = Path(__file__).parent / "pending_replies.json"
+
+# Email types that warrant a draft reply
+REPLY_TYPES = {"interview_invite", "recruiter_outreach", "application_update", "offer"}
+
+
+def load_pending_replies():
+    if REPLY_DRAFTS_FILE.exists():
+        return json.loads(REPLY_DRAFTS_FILE.read_text())
+    return {}
+
+
+def save_pending_replies(data):
+    REPLY_DRAFTS_FILE.write_text(json.dumps(data, indent=2))
+
+
+def draft_reply_with_claude(email_type, subject, sender, body):
+    """Draft a short professional reply for recruiter/interview emails."""
+    client = anthropic.Anthropic(api_key=ANTHROPIC_KEY)
+    sender_name = sender.split("<")[0].strip().split()[0] if sender else "there"
+
+    prompt = f"""Draft a short, professional email reply for Akshay Mittapally (Software Engineer, Irvine CA).
+
+Email received:
+From: {sender}
+Subject: {subject}
+Body: {body[:800]}
+
+Email type: {email_type}
+
+Akshay's context:
+- Software Engineer at Luxoft USA (Capital Group CRD platform), .NET/AWS/Python/Kafka
+- Actively job hunting for remote senior engineer / ML / cloud roles
+- Available for interviews any weekday, flexible on time zones
+
+Write a concise reply (3-5 sentences max). Be warm but professional.
+- For interview invites: confirm interest, ask for scheduling link or suggest times
+- For recruiter outreach: express interest, ask about role details / comp range
+- For offers: express excitement, ask for offer letter / next steps
+- For application updates: thank them, reaffirm interest
+
+Return ONLY the email body text, no subject line, no sign-off needed (will be added automatically)."""
+
+    resp = client.messages.create(
+        model="claude-haiku-4-5-20251001",
+        max_tokens=300,
+        messages=[{"role": "user", "content": prompt}]
+    )
+    return resp.content[0].text.strip()
+
+
+def send_reply_via_gmail(to_address, subject, body):
+    """Send a reply email via Gmail SMTP."""
+    import smtplib
+    from email.mime.text import MIMEText
+
+    full_body = body + "\n\nBest regards,\nAkshay Mittapally\nakshayreddy2022@gmail.com | +1 (913) 940 6869"
+    msg = MIMEText(full_body)
+    msg["Subject"] = f"Re: {subject}" if not subject.lower().startswith("re:") else subject
+    msg["From"]    = GMAIL_ADDR
+    msg["To"]      = to_address
+
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as smtp:
+        smtp.login(GMAIL_ADDR, GMAIL_PASS)
+        smtp.send_message(msg)
+
+
+def handle_reply_callback(draft_id):
+    """Called when user taps ✅ Send Reply in Telegram — sends the stored draft."""
+    pending = load_pending_replies()
+    draft = pending.get(draft_id)
+    if not draft:
+        send_telegram(f"⚠️ Reply draft `{draft_id}` not found (already sent or expired).")
+        return
+
+    try:
+        send_reply_via_gmail(draft["to"], draft["subject"], draft["body"])
+        del pending[draft_id]
+        save_pending_replies(pending)
+        send_telegram(f"✅ Reply sent to *{draft['to_name']}*!")
+    except Exception as e:
+        send_telegram(f"⚠️ Failed to send reply: {e}")
+
+
 def check_priority_emails():
     seen = load_seen()
     new_seen = set()
@@ -95,7 +179,7 @@ def check_priority_emails():
         _, data = mail.search(None, f'(SINCE {since} UNSEEN)')
 
         ids = data[0].split() if data[0] else []
-        for eid in ids[-30:]:  # check up to 30 recent
+        for eid in ids[-30:]:
             try:
                 _, msg_data = mail.fetch(eid, "(RFC822)")
                 msg = email.message_from_bytes(msg_data[0][1])
@@ -103,12 +187,10 @@ def check_priority_emails():
                 subject = msg.get("Subject", "(no subject)")
                 sender  = msg.get("From", "")
 
-                # Skip already seen
                 if msg_id in seen:
                     continue
                 new_seen.add(msg_id)
 
-                # Get body
                 body = ""
                 if msg.is_multipart():
                     for part in msg.walk():
@@ -124,7 +206,6 @@ def check_priority_emails():
                     except Exception:
                         pass
 
-                # Check timestamp — only last 1 hour
                 try:
                     date_str = msg.get("Date", "")
                     msg_dt = parsedate_to_datetime(date_str)
@@ -138,7 +219,7 @@ def check_priority_emails():
 
                 if is_priority(subject, body):
                     result = classify_with_claude(subject, sender, body)
-                    alerts.append((result, subject, sender))
+                    alerts.append((result, subject, sender, body, msg_id))
 
             except Exception:
                 continue
@@ -160,14 +241,57 @@ def check_priority_emails():
         "other":               "📧",
     }
 
-    for result, subject, sender in alerts:
-        emoji = TYPE_EMOJI.get(result.get("type", "other"), "📧")
-        urgency = "🚨 *URGENT* " if result.get("urgent") else ""
-        msg = (f"{urgency}{emoji} *{result.get('type', 'Email').replace('_', ' ').title()}*\n\n"
-               f"*From:* {sender[:50]}\n"
-               f"*Subject:* {subject[:80]}\n\n"
-               f"_{result.get('summary', '')}_")
-        send_telegram(msg)
+    pending = load_pending_replies()
+
+    for result, subject, sender, body, msg_id in alerts:
+        email_type = result.get("type", "other")
+        emoji      = TYPE_EMOJI.get(email_type, "📧")
+        urgency    = "🚨 *URGENT* " if result.get("urgent") else ""
+
+        alert_msg = (
+            f"{urgency}{emoji} *{email_type.replace('_', ' ').title()}*\n\n"
+            f"*From:* {sender[:60]}\n"
+            f"*Subject:* {subject[:80]}\n\n"
+            f"_{result.get('summary', '')}_"
+        )
+
+        # Draft a reply for actionable email types
+        if email_type in REPLY_TYPES:
+            try:
+                draft_body = draft_reply_with_claude(email_type, subject, sender, body)
+                draft_id   = msg_id.replace("<", "").replace(">", "")[-20:]
+                to_address = sender.split("<")[-1].rstrip(">") if "<" in sender else sender
+                to_name    = sender.split("<")[0].strip() or sender
+
+                pending[draft_id] = {
+                    "to": to_address, "to_name": to_name,
+                    "subject": subject, "body": draft_body,
+                }
+                save_pending_replies(pending)
+
+                alert_msg += (
+                    f"\n\n✉️ *Draft Reply:*\n_{draft_body[:300]}_"
+                    f"\n\n_Tap ✅ to send or ✏️ to edit_"
+                )
+
+                from telegram_topics import TOPICS, GROUP_ID, TOKEN as TG_TOKEN
+                payload = {
+                    "chat_id": GROUP_ID,
+                    "text": alert_msg,
+                    "parse_mode": "Markdown",
+                    "message_thread_id": TOPICS["emails"],
+                    "reply_markup": json.dumps({"inline_keyboard": [[
+                        {"text": "✅ Send Reply", "callback_data": f"sendreply_{draft_id}"},
+                        {"text": "🗑 Dismiss",    "callback_data": f"dismissreply_{draft_id}"},
+                    ]]})
+                }
+                requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage", json=payload)
+                print(f"Alert + draft sent: {subject[:50]}")
+                continue
+            except Exception as e:
+                print(f"Draft reply error: {e}")
+
+        send_telegram(alert_msg)
         print(f"Alert sent: {subject[:50]}")
 
     if not alerts:
