@@ -122,7 +122,7 @@ linkedin_apply.py (subprocess, Playwright)
 - **Model**: `claude-haiku-4-5-20251001` (fast, cheap for chat)
 - **Context**: Last 20 messages kept in `conversation_history`
 - **Tools**: 10 tools registered — calendar CRUD, job lookup, email fetch, stock check/add/remove/list, job search
-- **System prompt**: Full profile — name, job, schedule, skills, goals (see `SYSTEM_PROMPT` in `bot_server.py`)
+- **System prompt**: Full profile — name, job, schedule, skills, goals (see `SYSTEM_PROMPT` in `persona.py`)
 
 ## Telegram Group Structure
 

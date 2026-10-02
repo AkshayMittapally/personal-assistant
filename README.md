@@ -20,6 +20,8 @@ A Telegram bot that acts as a personal assistant — powered by Claude AI. Handl
 
 ```
 bot_server.py          — Main Telegram bot loop, handles all commands
+slack_bot.py           — Slack bot (Socket Mode) on a free AI model (Groq / Gemini)
+persona.py             — Shared Bunty system prompt used by both bots
 telegram_topics.py     — Routes messages to correct Telegram group topics
 email_bot.py           — Gmail IMAP reader + Claude summarizer
 smart_email_alert.py   — Priority email watcher (runs every 15 min via cron)
@@ -58,7 +60,7 @@ You need:
 
 ### 3. Customize for yourself
 
-Edit `bot_server.py` and update the `SYSTEM_PROMPT` with your own:
+Edit `persona.py` and update the `SYSTEM_PROMPT` with your own:
 - Name, email, location
 - Work experience and tech stack
 - Daily schedule
@@ -91,6 +93,23 @@ python3 bot_server.py
 python3 setup_calendar.py
 # Follow the browser prompt to authorize — saves token.json
 ```
+
+## Slack bot (free AI)
+
+`slack_bot.py` runs Bunty in Slack on a **free** model — Groq (Llama 3.3 70B) or Google Gemini 2.5 Flash — instead of the paid Claude API. It uses Socket Mode, so it runs on your laptop with no public URL.
+
+1. **Get a free AI key** — [Groq](https://console.groq.com/keys) or [Gemini](https://aistudio.google.com/apikey) — and put it in `~/.env` as `GROQ_API_KEY` or `GEMINI_API_KEY`.
+2. **Create the Slack app** at [api.slack.com/apps](https://api.slack.com/apps) → *Create New App* → *From scratch*:
+   - *Socket Mode* → enable it, create an app-level token with `connections:write` → `SLACK_APP_TOKEN` (`xapp-...`)
+   - *OAuth & Permissions* → bot scopes: `app_mentions:read`, `chat:write`, `im:history`, `im:read`, `im:write`
+   - *Event Subscriptions* → enable, subscribe to bot events `app_mention` and `message.im`
+   - *App Home* → enable the *Messages Tab* and tick "Allow users to send messages"
+   - *Install to Workspace* → copy the Bot User OAuth Token → `SLACK_BOT_TOKEN` (`xoxb-...`)
+3. `pip3 install -r requirements.txt && python3 slack_bot.py`
+
+DM the bot, or `@mention` it in a channel. Send `help`, `schedule`, `mystatus` or `reset` as the whole message for commands (no leading `/` — Slack intercepts those). Set `SLACK_ALLOWED_USER_ID` to lock it to just you.
+
+The Slack bot only chats; it has no live tool access (Gmail, LinkedIn, stocks, resume). Those still need the Telegram bot.
 
 ## Auto-start on macOS (runs 24/7, survives screen lock)
 

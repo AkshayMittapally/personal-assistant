@@ -102,7 +102,7 @@ LINKEDIN_PASSWORD=yourpassword
 
 ## 5. Customize for Yourself
 
-### System prompt (`bot_server.py`)
+### System prompt (`persona.py`)
 Update `SYSTEM_PROMPT` with your own:
 - Name, email, phone, location
 - Current job and tech stack
