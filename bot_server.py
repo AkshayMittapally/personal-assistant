@@ -9,6 +9,7 @@ import anthropic
 import time
 import json
 import os
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -142,9 +143,10 @@ def send_message(text, parse_mode="Markdown", thread_id=None):
     payload = {
         "chat_id":    GROUP_ID,
         "text":       text,
-        "parse_mode": parse_mode,
         "message_thread_id": thread_id if thread_id else TOPICS["chat"],
     }
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
     resp = requests.post(f"{TELEGRAM_API}/sendMessage", json=payload)
     return resp.ok
 
@@ -479,8 +481,83 @@ def ask_claude(user_message):
             return reply
 
 
-def handle_command(text):
+# ── opencode integration (Option A: one-shot `opencode run` via subprocess) ──
+
+OPENCODE_BIN     = str(Path.home() / ".opencode" / "bin" / "opencode")
+OPENCODE_TIMEOUT = 180  # seconds
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _parse_opencode_output(stdout):
+    """Extract assistant text from `opencode run --format json` NDJSON stream."""
+    texts = []
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if ev.get("type") == "text":
+            t = ev.get("part", {}).get("text", "")
+            if t:
+                texts.append(_ANSI_RE.sub("", t))
+    return "\n".join(texts).strip()
+
+
+def run_opencode(prompt, timeout=OPENCODE_TIMEOUT):
+    """Run a one-shot opencode task rooted in the email_assistant repo. Returns reply text."""
+    env = os.environ.copy()
+    if ANTHROPIC_KEY:
+        env["ANTHROPIC_API_KEY"] = ANTHROPIC_KEY
+
+    cmd = [OPENCODE_BIN, "run", prompt, "--format", "json", "--auto", "--dir", str(BASE)]
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True,
+            timeout=timeout, cwd=str(BASE), env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return f"⚠️ opencode timed out after {timeout}s — try a smaller task."
+    except FileNotFoundError:
+        return "⚠️ opencode binary not found at ~/.opencode/bin/opencode"
+
+    reply = _parse_opencode_output(proc.stdout)
+    if reply:
+        return reply
+
+    err = (proc.stderr or "").strip()
+    if proc.returncode != 0 and err:
+        return f"⚠️ opencode failed (exit {proc.returncode}):\n```\n{err[-800:]}\n```"
+    return "⚠️ opencode returned no text output."
+
+
+def _opencode_worker(task, thread_id):
+    """Background worker: run opencode and post the result to the right topic."""
+    try:
+        result = run_opencode(task)
+    except Exception as e:
+        result = f"⚠️ opencode error: {e}"
+    # opencode output often has * _ ` that break Telegram Markdown — retry plain if rejected
+    if not send_message(result, thread_id=thread_id):
+        send_message(result, parse_mode=None, thread_id=thread_id)
+
+
+def _strip_bot_username(text):
+    """Remove @BotUsername from a Telegram command: '/oc@HeyBuntyBot x' -> '/oc x'."""
+    parts = text.split(None, 1)
+    if not parts:
+        return text
+    cmd_word = parts[0].split("@", 1)[0]
+    rest = parts[1] if len(parts) > 1 else ""
+    return f"{cmd_word} {rest}".strip() if rest else cmd_word
+
+
+def handle_command(text, thread_id=None):
     """Handle special /commands."""
+    text = _strip_bot_username(text)
     cmd = text.lower().strip()
 
     if cmd == "/start":
@@ -671,6 +748,20 @@ def handle_command(text):
         except Exception as e:
             return f"⚠️ Error: {e}"
 
+    if cmd == "/opencode" or cmd.startswith("/opencode ") or cmd == "/oc" or cmd.startswith("/oc "):
+        task = ""
+        for prefix in ("/opencode", "/oc"):
+            if cmd.startswith(prefix):
+                task = text[len(prefix):].strip()
+                break
+        if not task:
+            return ("Usage: `/opencode <task>` (alias `/oc`)\n"
+                    "Example: `/oc list every python file in this repo and its line count`\n\n"
+                    "Runs opencode (full agentic access to your email_assistant repo) and posts the result here.")
+        import threading
+        threading.Thread(target=_opencode_worker, args=(task, thread_id), daemon=True).start()
+        return "🤖 Running opencode — I'll post the result here when it finishes."
+
     if cmd == "/help":
         return ("🤖 *Available Commands:*\n\n"
                 "*Job Search:*\n"
@@ -697,6 +788,8 @@ def handle_command(text):
                 "/jobs — LinkedIn job alerts from Gmail\n"
                 "/stocks — check stock drops now\n"
                 "/post [topic] — post to LinkedIn\n\n"
+                "*Coding (opencode):*\n"
+                "/opencode [task] — run an agentic coding task on this repo (alias /oc)\n\n"
                 "Or just chat with me normally!")
 
     return None
@@ -754,7 +847,7 @@ def run():
 
                 # Check for commands first
                 if text.startswith("/"):
-                    reply = handle_command(text)
+                    reply = handle_command(text, thread_id=thread_id)
                     if reply:
                         send_message(reply, thread_id=thread_id)
                         continue
